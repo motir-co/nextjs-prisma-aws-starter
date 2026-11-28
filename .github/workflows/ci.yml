@@ -176,6 +176,38 @@ jobs:
       - run: pnpm prisma generate
       - run: pnpm build
 
+  # The SCIP index — the precise code facts Motir's code graph serves for this
+  # repository, built here in CI and uploaded straight to the code graph. A thin
+  # caller of motir-core's shared workflow, pinned to @main so a fix there reaches
+  # every project made from this starter with no edit here.
+  #
+  # Motir installs the upload credential itself (the MOTIR_SCIP_UPLOAD_TOKEN
+  # secret and the MOTIR_CODEGRAPH_REPOSITORY_ID / MOTIR_CODEGRAPH_UPLOAD_URL
+  # variables) once the code graph has registered the repository. Until then,
+  # and always on the template itself, the job ends green with `skipped: not
+  # configured for SCIP upload`. A pull request's run prints its skip and uploads
+  # nothing: only the default branch is uploaded.
+  #
+  # The index command installs exactly as the jobs above do (pnpm from
+  # `packageManager` via corepack, the frozen lockfile, the generated Prisma
+  # client, so its types resolve), then runs scip-typescript at the version the
+  # code graph's own indexer pins.
+  scip:
+    name: SCIP index
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    uses: motir-co/motir-core/.github/workflows/scip-upload.yml@main
+    with:
+      indexer: scip-typescript
+      node-version: '22'
+      index-command: |
+        set -euo pipefail
+        export HUSKY=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+        corepack enable
+        pnpm install --frozen-lockfile
+        pnpm prisma generate
+        npx --yes @sourcegraph/scip-typescript@0.6.2 index --output index.scip
+    secrets: inherit
+
   e2e:
     name: Playwright E2E
     runs-on: ${{ vars.MOTIR_RUNNER || 'ubuntu-latest' }}
