@@ -464,10 +464,11 @@ step, its credential is a Secrets Manager secret, no IAM statement grants
   `linux/amd64` build, so the native module matches Lambda and Fargate. It
   starts with `node server.js` on port 3000.
 - **The entrypoint** — [`scripts/aws/entrypoint.mjs`](scripts/aws/entrypoint.mjs)
-  reads `MOTIR_DATABASE_SECRET_ARN` and `MOTIR_ENV_SECRET_ARN`, builds
-  `DATABASE_URL` (TLS, verified against the Amazon RDS CA bundle the image
-  ships) and the app's other variables, then runs its command. With neither
-  ARN set it just runs the command, so the image works anywhere.
+  loads `DATABASE_URL` and the app's other variables from the secrets it is
+  handed (see _The secret contract_ below), trusts the Amazon RDS CA bundle
+  the image ships for the database's TLS, then runs its command. With no ARN
+  set and no RDS database it just runs the command, so the image works
+  anywhere.
 - **The manifest** — [`motir.hosting.json`](motir.hosting.json) tells Motir
   the target (`aws`), the port, the health path (`/api/health`), the build
   and start commands, and the database (`postgres`, migrated by
@@ -482,6 +483,29 @@ step, its credential is a Secrets Manager secret, no IAM statement grants
   `BETTER_AUTH_URL`, `EMAIL_PROVIDER`, and optionally `GOOGLE_CLIENT_ID` +
   `GOOGLE_CLIENT_SECRET`. On AWS all of them arrive through the two secrets
   above.
+
+### The secret contract
+
+The same image runs under this repository's own stack and under the release
+templates Motir's AWS adapter deploys it with, and
+[`scripts/aws/environment.mjs`](scripts/aws/environment.mjs) accepts both:
+
+| Deployed by                        | Database                                                                                                                                                         | Other variables                                |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| this repository's stack (`infra/`) | `MOTIR_DATABASE_SECRET_ARN` → the RDS-generated secret `{ username, password, host, port, dbname? }` (`MOTIR_DATABASE_NAME` names the database when it does not) | `MOTIR_ENV_SECRET_ARN` → a JSON object         |
+| Motir, function shape (Lambda)     | `MOTIR_DATABASE_SECRET_ARN` → Motir's connection secret `{ password, url }`; `url` becomes `DATABASE_URL` unchanged                                              | `MOTIR_ENVIRONMENT_SECRET_ARN` → a JSON object |
+| Motir, container shape (Fargate)   | `DATABASE_URL` set directly by ECS                                                                                                                               | set directly by ECS                            |
+
+- A variable already set always wins; between the two environment secrets the
+  first read (`MOTIR_ENV_SECRET_ARN`) keeps a name.
+- `NODE_EXTRA_CA_CERTS` is set to the shipped RDS bundle
+  (`/app/aws/rds-global-bundle.pem`) whenever it is unset and the process runs
+  on AWS — any of the three ARNs is set, or `DATABASE_URL` names an
+  `rds.amazonaws.com` host. `sslmode=require` verifies the server's
+  certificate, and Amazon RDS's CA is not in Node's bundle.
+- No error or log line carries a secret's value; failures name the variable.
+- [`tests/aws-entrypoint.test.ts`](tests/aws-entrypoint.test.ts) holds a
+  fixture of what each Motir template sets. Change it with the template.
 
 ## License
 

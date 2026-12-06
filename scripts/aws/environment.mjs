@@ -2,17 +2,30 @@
 // apart from entrypoint.mjs so tests/aws-entrypoint.test.ts can drive it with
 // no AWS call.
 //
-// On AWS the stack (infra/lib/app-stack.ts) hands the process ARNs, not values:
+// On AWS the process is handed ARNs, not values, under one of two contracts
+// (MOTIR-12562), and both are accepted:
 //
-//   MOTIR_DATABASE_SECRET_ARN  the RDS-generated secret ({ username, password,
-//                              host, port, dbname? }); MOTIR_DATABASE_NAME names
-//                              the database when the secret does not
-//   MOTIR_ENV_SECRET_ARN       a JSON object of further variables
-//                              (BETTER_AUTH_SECRET, GOOGLE_*, …)
+//   THIS REPOSITORY'S CDK STACK (infra/lib/app-stack.ts)
+//   MOTIR_DATABASE_SECRET_ARN     the RDS-generated secret ({ username, password,
+//                                 host, port, dbname? }); MOTIR_DATABASE_NAME
+//                                 names the database when the secret does not
+//   MOTIR_ENV_SECRET_ARN          a JSON object of further variables
+//                                 (BETTER_AUTH_SECRET, GOOGLE_*, …)
+//
+//   MOTIR'S TENANT RELEASE — function shape (function-release.yaml)
+//   MOTIR_DATABASE_SECRET_ARN     Motir's connection secret ({ password, url });
+//                                 its `url` is taken as DATABASE_URL, unchanged
+//   MOTIR_ENVIRONMENT_SECRET_ARN  a JSON object of the release's variables
+//
+//   MOTIR'S TENANT RELEASE — container shape (container-release.yaml)
+//   DATABASE_URL and every secret variable arrive already set (ECS `secrets`);
+//   only the RDS CA needs adding.
 //
 // A variable already set in the environment always wins, so a value passed
-// explicitly is never replaced by the secret's. With neither ARN set — on Fly,
-// on the serverless target, on a laptop — nothing is added.
+// explicitly is never replaced by a secret's; between the two environment
+// secrets the first one read (MOTIR_ENV_SECRET_ARN) keeps a name. With no ARN
+// set and no RDS database — on Fly, on the serverless target, on a laptop —
+// nothing is added.
 
 /**
  * A failure the entrypoint may print. Its message is built only from fixed text
@@ -26,6 +39,16 @@ export class EnvironmentError extends Error {
 /** The RDS certificate bundle the image ships; see the Dockerfile. */
 export const RDS_CA_BUNDLE = '/app/aws/rds-global-bundle.pem';
 
+/** The variables naming a JSON object of further variables, in the order they
+ *  are read: this repository's stack's, then Motir's release's. */
+const ENVIRONMENT_SECRET_VARIABLES = ['MOTIR_ENV_SECRET_ARN', 'MOTIR_ENVIRONMENT_SECRET_ARN'];
+
+/** Every variable whose presence means the image runs on AWS. */
+const AWS_SECRET_VARIABLES = [...ENVIRONMENT_SECRET_VARIABLES, 'MOTIR_DATABASE_SECRET_ARN'];
+
+/** Amazon RDS endpoints, in the commercial partitions and in China. */
+const RDS_HOST = /\.rds\.amazonaws\.com(\.cn)?$/;
+
 /**
  * @param {Record<string, string | undefined>} env
  * @param {(arn: string) => Promise<string | undefined>} readSecret
@@ -35,14 +58,14 @@ export async function resolveEnvironment(env, readSecret) {
   /** @type {Record<string, string>} */
   const added = {};
 
-  const envSecretArn = env['MOTIR_ENV_SECRET_ARN'];
-  if (envSecretArn) {
-    const values = parseObject(
-      await readNamedSecret(readSecret, envSecretArn, 'MOTIR_ENV_SECRET_ARN'),
-      'MOTIR_ENV_SECRET_ARN',
-    );
+  for (const source of ENVIRONMENT_SECRET_VARIABLES) {
+    const arn = env[source];
+    if (!arn) continue;
+    const values = parseObject(await readNamedSecret(readSecret, arn, source), source);
     for (const [name, value] of Object.entries(values)) {
-      if (typeof value === 'string' && env[name] === undefined) added[name] = value;
+      if (typeof value === 'string' && env[name] === undefined && !(name in added)) {
+        added[name] = value;
+      }
     }
   }
 
@@ -52,13 +75,57 @@ export async function resolveEnvironment(env, readSecret) {
       await readNamedSecret(readSecret, databaseSecretArn, 'MOTIR_DATABASE_SECRET_ARN'),
       'MOTIR_DATABASE_SECRET_ARN',
     );
-    added['DATABASE_URL'] = databaseUrl(secret, env['MOTIR_DATABASE_NAME']);
-    // RDS requires TLS, and node-postgres verifies the server's certificate,
-    // which is signed by Amazon RDS's own CA rather than a public one.
-    if (env['NODE_EXTRA_CA_CERTS'] === undefined) added['NODE_EXTRA_CA_CERTS'] = RDS_CA_BUNDLE;
+    added['DATABASE_URL'] = secretDatabaseUrl(secret, env['MOTIR_DATABASE_NAME']);
+  }
+
+  // RDS requires TLS, and `sslmode=require` verifies the server's certificate
+  // (pg-connection-string 2.x reads it as verify-full), which is signed by
+  // Amazon RDS's own CA rather than a public one. So on AWS the shipped bundle
+  // is trusted whoever built the URL.
+  if (env['NODE_EXTRA_CA_CERTS'] === undefined && runsOnAws(env, added)) {
+    added['NODE_EXTRA_CA_CERTS'] = RDS_CA_BUNDLE;
   }
 
   return added;
+}
+
+/**
+ * DATABASE_URL from a database secret: Motir's connection secret carries the
+ * assembled `url`, taken unchanged; an RDS-generated secret carries the parts.
+ *
+ * @param {Record<string, unknown>} secret
+ * @param {string | undefined} fallbackName
+ */
+function secretDatabaseUrl(secret, fallbackName) {
+  const url = secret['url'];
+  if (typeof url === 'string' && url !== '') return url;
+  return databaseUrl(secret, fallbackName);
+}
+
+/**
+ * Whether the process runs on AWS: a secret ARN was handed to it, or its
+ * database is an Amazon RDS endpoint (Motir's container shape, which sets
+ * DATABASE_URL directly and hands no ARN).
+ *
+ * @param {Record<string, string | undefined>} env
+ * @param {Record<string, string>} added
+ */
+function runsOnAws(env, added) {
+  if (AWS_SECRET_VARIABLES.some((name) => Boolean(env[name]))) return true;
+  return isRdsUrl(env['DATABASE_URL'] ?? added['DATABASE_URL']);
+}
+
+/**
+ * @param {string | undefined} url
+ */
+function isRdsUrl(url) {
+  if (!url) return false;
+  try {
+    return RDS_HOST.test(new URL(url).hostname);
+  } catch {
+    // Not a URL: Prisma will refuse it with its own error; it is not ours to judge.
+    return false;
+  }
 }
 
 /**
