@@ -188,24 +188,24 @@ jobs:
   # configured for SCIP upload`. A pull request's run prints its skip and uploads
   # nothing: only the default branch is uploaded.
   #
-  # The index command installs exactly as the jobs above do (pnpm from
-  # `packageManager` via corepack, the frozen lockfile, the generated Prisma
-  # client, so its types resolve), then runs scip-typescript at the version the
-  # code graph's own indexer pins.
+  # The index is the code graph's own (MOTIR-12850): the shared workflow runs the
+  # worker's install, build and emit in the worker's indexer image, so this job
+  # passes no index command or toolchain version. `install-command` is the one
+  # input kept: the worker's install recipes do not run `prisma generate`, and
+  # the project's types need it to resolve.
   scip:
     name: SCIP index
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     uses: motir-co/motir-core/.github/workflows/scip-upload.yml@main
     with:
       indexer: scip-typescript
-      node-version: '22'
-      index-command: |
+      root: .
+      install-command: |
         set -euo pipefail
         export HUSKY=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
         corepack enable
         pnpm install --frozen-lockfile
         pnpm prisma generate
-        npx --yes @sourcegraph/scip-typescript@0.6.2 index --output index.scip
     secrets: inherit
 
   e2e:
